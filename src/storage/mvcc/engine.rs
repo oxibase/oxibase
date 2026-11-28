@@ -279,15 +279,7 @@ pub struct MVCCEngine {
     #[allow(clippy::type_complexity)]
     pub(crate) sequences:
         Arc<RwLock<FxHashMap<String, FxHashMap<String, Arc<crate::core::SequenceState>>>>>,
-    #[allow(clippy::type_complexity)]
-    ring_buffers: Arc<
-        RwLock<
-            FxHashMap<
-                String,
-                std::sync::Arc<parking_lot::RwLock<std::collections::VecDeque<crate::core::Row>>>,
-            >,
-        >,
-    >,
+    ring_buffers: Arc<RwLock<FxHashMap<String, Arc<crate::storage::mvcc::RingBuffer>>>>,
     persistence: Arc<Option<PersistenceManager>>,
     /// Flag to indicate we're loading from disk to avoid triggering redundant WAL writes
     /// (Arc-wrapped for safe sharing with transactions)
@@ -573,9 +565,8 @@ impl MVCCEngine {
                             || table_name == "metrics");
 
                     if is_telemetry_table {
-                        let buffer = std::sync::Arc::new(parking_lot::RwLock::new(
-                            std::collections::VecDeque::with_capacity(100_000),
-                        ));
+                        let buffer =
+                            Arc::new(crate::storage::mvcc::RingBuffer::with_capacity(100_000));
                         let mut ring_buffers = self.ring_buffers.write().unwrap();
                         ring_buffers.insert(table_name, buffer);
                     } else {
@@ -1441,9 +1432,7 @@ impl MVCCEngine {
             && (table_name == "logs" || table_name == "traces" || table_name == "metrics");
 
         if is_telemetry_table {
-            let buffer = std::sync::Arc::new(parking_lot::RwLock::new(
-                std::collections::VecDeque::with_capacity(100_000),
-            ));
+            let buffer = Arc::new(crate::storage::mvcc::RingBuffer::with_capacity(100_000));
             {
                 let mut ring_buffers = self.ring_buffers.write().unwrap();
                 ring_buffers.insert(table_name.clone(), buffer);
@@ -3083,15 +3072,7 @@ struct EngineOperations {
     /// Shared reference to loading_from_disk flag
     loading_from_disk: Arc<AtomicBool>,
     /// Shared reference to ring buffers
-    #[allow(clippy::type_complexity)]
-    ring_buffers: Arc<
-        RwLock<
-            FxHashMap<
-                String,
-                std::sync::Arc<parking_lot::RwLock<std::collections::VecDeque<crate::core::Row>>>,
-            >,
-        >,
-    >,
+    ring_buffers: Arc<RwLock<FxHashMap<String, Arc<crate::storage::mvcc::RingBuffer>>>>,
 }
 
 // EngineOperations is Send + Sync because all fields are Arc-wrapped thread-safe types
@@ -3267,12 +3248,10 @@ impl TransactionEngineOperations for EngineOperations {
                 || table_name_lower == "metrics");
 
         if is_telemetry_table {
-            let buffer = std::sync::Arc::new(parking_lot::RwLock::new(
-                std::collections::VecDeque::with_capacity(100_000),
-            ));
+            let buffer = Arc::new(crate::storage::mvcc::RingBuffer::with_capacity(100_000));
             {
                 let mut ring_buffers = (*self.ring_buffers).write().unwrap();
-                ring_buffers.insert(table_name_lower.clone(), std::sync::Arc::clone(&buffer));
+                ring_buffers.insert(table_name_lower.clone(), Arc::clone(&buffer));
             }
             Ok(Box::new(crate::storage::mvcc::SystemRingBufferTable::new(
                 full_name, schema, 100_000, buffer,

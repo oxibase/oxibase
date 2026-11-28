@@ -88,6 +88,8 @@ fn test_telemetry_query() {
     }
     assert_eq!(ids.len(), 3);
     assert!(ids[0] > 0);
-    assert_eq!(ids[1], ids[0] + 1);
-    assert_eq!(ids[2], ids[1] + 1);
+    // Other log writers may interleave rows, so ids are monotonic but not
+    // necessarily consecutive.
+    assert!(ids[1] > ids[0], "ids should increase: {ids:?}");
+    assert!(ids[2] > ids[1], "ids should increase: {ids:?}");
 }

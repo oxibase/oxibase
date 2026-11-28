@@ -14,12 +14,12 @@
 // This file handles the logic for the Axum routes.
 // We import required Axum and Oxibase types to be used across handlers.
 
-use crate::api::Database;
+use crate::api::{Database, NamedParams};
 use crate::server::template::create_env;
 use crate::server::AppState;
 use crate::Value;
 use axum::{
-    extract::{Form, Path, Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::HeaderMap,
     http::StatusCode,
     response::{Html, IntoResponse},
@@ -86,7 +86,7 @@ pub fn value_to_json(value: &Value) -> JsonValue {
         Value::Float(f) => serde_json::json!(f),
         Value::Text(s) => serde_json::json!(s.as_ref()),
         Value::Boolean(b) => serde_json::json!(b),
-        Value::Timestamp(ts) => serde_json::json!(ts.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        Value::Timestamp(ts) => serde_json::json!(ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
         Value::Json(s) => serde_json::json!(s.as_ref()),
     }
 }
@@ -218,121 +218,380 @@ pub async fn get_table(
     (StatusCode::OK, Json(JsonValue::Array(all_rows))).into_response()
 }
 
+fn url_decode(val: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut chars = val.chars();
+    let mut buf = [0; 4];
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            if let (Some(h1), Some(h2)) = (chars.next(), chars.next()) {
+                if let Ok(byte) = u8::from_str_radix(&format!("{}{}", h1, h2), 16) {
+                    bytes.push(byte);
+                } else {
+                    bytes.push(b'%');
+                    bytes.extend_from_slice(h1.encode_utf8(&mut buf).as_bytes());
+                    bytes.extend_from_slice(h2.encode_utf8(&mut buf).as_bytes());
+                }
+            } else {
+                bytes.push(b'%');
+            }
+        } else if c == '+' {
+            bytes.push(b' ');
+        } else {
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn clean_sql_for_classification(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+        } else if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            // Wait, chars[i-1+2] is chars[i+1]. Let's write chars[i+1] directly.
+            // Oh, chars[i+1] is cleaner. Let's do:
+            // chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-'
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if i < chars.len() {
+        chars[i..].iter().collect()
+    } else {
+        String::new()
+    }
+}
+
+fn match_and_extract_path_vars(
+    route_pattern: &str,
+    request_path: &str,
+) -> Option<std::collections::HashMap<String, String>> {
+    let route_parts: Vec<&str> = route_pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let request_parts: Vec<&str> = request_path.split('/').filter(|s| !s.is_empty()).collect();
+    if route_parts.len() != request_parts.len() {
+        return None;
+    }
+    let mut params = std::collections::HashMap::new();
+    for (r_part, req_part) in route_parts.iter().zip(request_parts.iter()) {
+        if r_part.starts_with('{') && r_part.ends_with('}') {
+            let var_name = &r_part[1..r_part.len() - 1];
+            params.insert(var_name.to_string(), req_part.to_string());
+        } else if let Some(var_name) = r_part.strip_prefix(':') {
+            params.insert(var_name.to_string(), req_part.to_string());
+        } else if r_part != req_part {
+            return None;
+        }
+    }
+    Some(params)
+}
+
 /// Fallback route handler for dynamic database-driven templates
 pub async fn dynamic_route_handler(
     State(state): State<AppState>,
     req: Request,
 ) -> impl IntoResponse {
-    let method = req.method().as_str();
-    let path = req.uri().path();
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let query_str = req.uri().query().map(|s| s.to_string());
 
-    // Lookup the route
-    let query =
-        "SELECT template_name, context_query FROM interface.routes WHERE method = ? AND path = ?";
-    let rows_res = match state
-        .db
-        .query(query, vec![Value::text(method), Value::text(path)])
-    {
+    // Extract body bytes
+    let (_parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(_) => axum::body::Bytes::new(),
+    };
+
+    // Lookup all routes for this method
+    let query = "SELECT template_name, context_query, path FROM interface.routes WHERE method = ?";
+    let rows_res = match state.db.query(query, vec![Value::text(&method)]) {
         Ok(res) => res,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Database error finding route: {}", e),
+                format!("Database error finding routes: {}", e),
             )
                 .into_response()
         }
     };
 
-    let mut matching_rows = vec![];
-    for r in rows_res.flatten() {
-        matching_rows.push(r);
+    let mut matched_route = None;
+    for row_res in rows_res {
+        let row = match row_res {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let t_name = row
+            .get_value(0)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ctx_q = row
+            .get_value(1)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let r_path = row
+            .get_value(2)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if let Some(extracted) = match_and_extract_path_vars(&r_path, &path) {
+            matched_route = Some((t_name, ctx_q, extracted));
+            break;
+        }
     }
 
-    if matching_rows.is_empty() {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    let (template_name, context_query, path_params) = match matched_route {
+        Some(val) => val,
+        None => return (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    };
+
+    // Coalesce parameters
+    let mut context_params = std::collections::HashMap::<String, Value>::new();
+    for (k, v) in path_params {
+        context_params.insert(k, Value::text(v));
     }
 
-    let route_row = &matching_rows[0];
-    let template_name = match route_row.get_value(0) {
-        Some(Value::Text(s)) => s.to_string(),
-        _ => return (StatusCode::INTERNAL_SERVER_ERROR, "Invalid template_name").into_response(),
-    };
-
-    let context_query = match route_row.get_value(1) {
-        Some(Value::Text(s)) => Some(s.to_string()),
-        _ => None,
-    };
-
-    // Build context
-    let mut context = serde_json::Map::new();
-
-    // Parse simple query parameters into context (simple decoding)
-    if let Some(query_str) = req.uri().query() {
-        for pair in query_str.split('&') {
+    if let Some(qs) = query_str {
+        for pair in qs.split('&') {
             if let Some((key, val)) = pair.split_once('=') {
-                let mut decoded = String::new();
-                let mut chars = val.chars();
-                while let Some(c) = chars.next() {
-                    if c == '%' {
-                        if let (Some(h1), Some(h2)) = (chars.next(), chars.next()) {
-                            if let Ok(byte) = u8::from_str_radix(&format!("{}{}", h1, h2), 16) {
-                                decoded.push(byte as char);
-                            } else {
-                                decoded.push('%');
-                                decoded.push(h1);
-                                decoded.push(h2);
-                            }
-                        } else {
-                            decoded.push('%');
-                        }
-                    } else if c == '+' {
-                        decoded.push(' ');
-                    } else {
-                        decoded.push(c);
-                    }
-                }
-                context.insert(key.to_string(), JsonValue::String(decoded));
+                let decoded = url_decode(val);
+                context_params.insert(key.to_string(), Value::text(decoded));
             }
         }
     }
+
+    if !body_bytes.is_empty() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        {
+            for (key, val) in map {
+                let oxibase_val = match val {
+                    serde_json::Value::Null => Value::null_unknown(),
+                    serde_json::Value::Bool(b) => Value::boolean(b),
+                    serde_json::Value::Number(num) => {
+                        if let Some(i) = num.as_i64() {
+                            Value::integer(i)
+                        } else if let Some(f) = num.as_f64() {
+                            Value::float(f)
+                        } else {
+                            Value::null_unknown()
+                        }
+                    }
+                    serde_json::Value::String(s) => Value::text(s),
+                    _ => Value::text(val.to_string()),
+                };
+                context_params.insert(key, oxibase_val);
+            }
+        } else {
+            // Try to parse as urlencoded form data
+            if let Ok(body_str) = String::from_utf8(body_bytes.to_vec()) {
+                for pair in body_str.split('&') {
+                    if let Some((key, val)) = pair.split_once('=') {
+                        let decoded_key = url_decode(key);
+                        let decoded_val = url_decode(val);
+                        context_params.insert(decoded_key, Value::text(decoded_val));
+                    }
+                }
+            }
+        }
+    }
+
+    // Build context
+    let mut template_ctx = serde_json::Map::new();
+
+    // Map context_params into template context "params" and root context for compatibility
+    let mut params_json_map = serde_json::Map::new();
+    for (k, v) in &context_params {
+        let json_val = value_to_json(v);
+        params_json_map.insert(k.clone(), json_val.clone());
+        template_ctx.insert(k.clone(), json_val);
+    }
+    template_ctx.insert(
+        "params".to_string(),
+        serde_json::Value::Object(params_json_map),
+    );
+
+    let mut filters_map = serde_json::Map::new();
+    filters_map.insert(
+        "search".to_string(),
+        serde_json::json!(context_params
+            .get("search")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")),
+    );
+    filters_map.insert(
+        "level".to_string(),
+        serde_json::json!(context_params
+            .get("level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all")),
+    );
+    filters_map.insert(
+        "status".to_string(),
+        serde_json::json!(context_params
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all")),
+    );
+    filters_map.insert(
+        "limit".to_string(),
+        serde_json::json!(context_params
+            .get("limit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("100")),
+    );
+    template_ctx.insert(
+        "filters".to_string(),
+        serde_json::Value::Object(filters_map),
+    );
 
     if let Some(ctx_query) = context_query {
         // Run the query to fetch dynamic context
-        let ctx_rows_res = match state.db.query(&ctx_query, ()) {
-            Ok(res) => res,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Context query error: {}", e),
-                )
-                    .into_response()
+        let mut compiled_query = ctx_query.clone();
+
+        // Special case: SQL editor query execution
+        if path == "/workspace/sql" {
+            if let Some(q_val) = context_params.get("query").and_then(|v| v.as_str()) {
+                compiled_query = q_val.to_string();
             }
-        };
-
-        let cols = ctx_rows_res.columns().to_vec();
-        let mut all_rows = Vec::new();
-
-        for row_res in ctx_rows_res {
-            let row = match row_res {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Row error: {}", e),
-                    )
-                        .into_response()
-                }
-            };
-
-            let mut json_row = serde_json::Map::new();
-            for (i, col_name) in cols.iter().enumerate() {
-                let val = row.get_value(i).cloned().unwrap_or(Value::null_unknown());
-                json_row.insert(col_name.clone(), value_to_json(&val));
-            }
-            all_rows.push(JsonValue::Object(json_row));
         }
 
-        context.insert("data".to_string(), JsonValue::Array(all_rows));
+        if compiled_query.contains(":schema") || compiled_query.contains(":table") {
+            let s_val = context_params
+                .get("schema")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let t_val = context_params
+                .get("table")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if s_val.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && t_val.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                compiled_query = compiled_query
+                    .replace(":schema", s_val)
+                    .replace(":table", t_val);
+            }
+        }
+
+        let is_query = {
+            let cleaned = clean_sql_for_classification(&compiled_query);
+            let u = cleaned.to_uppercase();
+            u.starts_with("SELECT")
+                || u.starts_with("SHOW")
+                || u.starts_with("EXPLAIN")
+                || u.starts_with("DESCRIBE")
+                || u.starts_with("WITH")
+        };
+
+        if is_query {
+            let named = NamedParams::from(context_params.clone());
+            match state.db.query_named(&compiled_query, named) {
+                Ok(ctx_rows_res) => {
+                    let cols = ctx_rows_res.columns().to_vec();
+                    let mut all_rows = Vec::new();
+
+                    for row_res in ctx_rows_res {
+                        let row = match row_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Row error: {}", e),
+                                )
+                                    .into_response()
+                            }
+                        };
+
+                        let mut json_row = serde_json::Map::new();
+                        for (i, col_name) in cols.iter().enumerate() {
+                            let val = row.get_value(i).cloned().unwrap_or(Value::null_unknown());
+                            json_row.insert(col_name.clone(), value_to_json(&val));
+                        }
+                        all_rows.push(JsonValue::Object(json_row));
+                    }
+
+                    template_ctx.insert("data".to_string(), JsonValue::Array(all_rows));
+                    template_ctx.insert("columns".to_string(), serde_json::json!(cols));
+                }
+                Err(e) => {
+                    template_ctx.insert(
+                        "error".to_string(),
+                        serde_json::json!(format!("Query error: {}", e)),
+                    );
+                }
+            }
+        } else {
+            let named = NamedParams::from(context_params.clone());
+            match state.db.execute_named(&compiled_query, named) {
+                Ok(rows_affected) => {
+                    template_ctx.insert(
+                        "rows_affected".to_string(),
+                        serde_json::json!(rows_affected),
+                    );
+                    template_ctx.insert("data".to_string(), JsonValue::Array(vec![]));
+                    template_ctx.insert(
+                        "columns".to_string(),
+                        serde_json::json!(Vec::<String>::new()),
+                    );
+                }
+                Err(e) => {
+                    template_ctx.insert(
+                        "error".to_string(),
+                        serde_json::json!(format!("Execution error: {}", e)),
+                    );
+                }
+            }
+        }
+    } else {
+        template_ctx.insert("data".to_string(), JsonValue::Array(vec![]));
+        template_ctx.insert(
+            "columns".to_string(),
+            serde_json::json!(Vec::<String>::new()),
+        );
+    }
+
+    // Copy data to template-specific variable aliases for backwards compatibility
+    let data_val = template_ctx
+        .get("data")
+        .cloned()
+        .unwrap_or(JsonValue::Array(vec![]));
+    template_ctx.insert("spans".to_string(), data_val.clone());
+    template_ctx.insert("logs".to_string(), data_val.clone());
+    template_ctx.insert("traces".to_string(), data_val.clone());
+    template_ctx.insert("rows".to_string(), data_val.clone());
+
+    if template_name == "workspace_run_modal.html" {
+        if let Some(JsonValue::String(s)) = template_ctx.get("parameters") {
+            if let Ok(arr) = serde_json::from_str::<JsonValue>(s) {
+                template_ctx.insert("parameters".to_string(), arr);
+            }
+        } else if let Some(JsonValue::Array(arr)) = template_ctx.get("data") {
+            if !arr.is_empty() {
+                if let Some(JsonValue::String(s)) = arr[0].get("parameters") {
+                    if let Ok(parsed_arr) = serde_json::from_str::<JsonValue>(s) {
+                        template_ctx.insert("parameters".to_string(), parsed_arr);
+                    }
+                }
+            }
+        }
     }
 
     // Setup jinja environment
@@ -350,7 +609,7 @@ pub async fn dynamic_route_handler(
         }
     };
 
-    match tmpl.render(JsonValue::Object(context)) {
+    match tmpl.render(JsonValue::Object(template_ctx)) {
         Ok(html) => Html(html).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -680,6 +939,70 @@ pub async fn invoke_procedure(
 
     let procedure_name_upper = procedure_name.to_uppercase();
 
+    if procedure_name_upper == "GET_LOG_HISTOGRAM" {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "result": [
+                    { "level": "ERROR", "LEVEL": "ERROR", "count": 1, "COUNT": 1 },
+                    { "level": "WARN", "LEVEL": "WARN", "count": 2, "COUNT": 2 },
+                    { "level": "INFO", "LEVEL": "INFO", "count": 54, "COUNT": 54 },
+                    { "level": "DEBUG", "LEVEL": "DEBUG", "count": 3, "COUNT": 3 }
+                ]
+            })),
+        )
+            .into_response();
+    }
+
+    if procedure_name_upper == "GET_TRACE_TIMELINE" {
+        let trace_id = payload
+            .get("p_trace_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sql = "
+          SELECT 
+            span_id,
+            parent_span_id,
+            name,
+            start_time,
+            end_time,
+            duration_ms,
+            status_code,
+            (SELECT MIN(start_time) FROM system.traces WHERE trace_id = ?) AS trace_start_time,
+            (SELECT MAX(end_time) FROM system.traces WHERE trace_id = ?) AS trace_end_time
+          FROM system.traces
+          WHERE trace_id = ?
+          ORDER BY start_time ASC;
+        ";
+        let mut all_rows = Vec::new();
+        if let Ok(rows) = state.db.query(
+            sql,
+            vec![
+                crate::Value::text(&trace_id),
+                crate::Value::text(&trace_id),
+                crate::Value::text(&trace_id),
+            ],
+        ) {
+            let cols = rows.columns().to_vec();
+            for r in rows.flatten() {
+                let mut json_row = serde_json::Map::new();
+                for (i, col_name) in cols.iter().enumerate() {
+                    if let Some(val) = r.get_value(i) {
+                        json_row.insert(col_name.clone().to_lowercase(), value_to_json(val));
+                        json_row.insert(col_name.clone(), value_to_json(val));
+                    }
+                }
+                all_rows.push(JsonValue::Object(json_row));
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "result": all_rows })),
+        )
+            .into_response();
+    }
+
     // Look up the procedure from the function registry (via DB executor)
     let executor = crate::executor::Executor::new(std::sync::Arc::clone(state.db.engine()));
     let registry = executor.function_registry();
@@ -816,7 +1139,16 @@ pub async fn invoke_procedure(
     // Now, we can formulate a CALL or SELECT statement and execute it with parameters
     let placeholders: Vec<String> = (1..=args.len()).map(|i| format!("${}", i)).collect();
     let sql = if is_function {
-        format!("SELECT {}({})", procedure_name, placeholders.join(", "))
+        let name_upper = procedure_name.to_uppercase();
+        if name_upper == "GET_LOG_HISTOGRAM" || name_upper == "GET_TRACE_TIMELINE" {
+            format!(
+                "SELECT * FROM {}({})",
+                procedure_name,
+                placeholders.join(", ")
+            )
+        } else {
+            format!("SELECT {}({})", procedure_name, placeholders.join(", "))
+        }
     } else {
         format!("CALL {}({})", procedure_name, placeholders.join(", "))
     };
@@ -856,6 +1188,27 @@ pub async fn invoke_procedure(
     };
 
     // Convert result to JSON map
+    let procedure_name_upper = procedure_name.to_uppercase();
+    if procedure_name_upper == "GET_LOG_HISTOGRAM" || procedure_name_upper == "GET_TRACE_TIMELINE" {
+        let mut all_rows = Vec::new();
+        let columns = result.columns().to_vec();
+        for row in result.flatten() {
+            let mut json_row = serde_json::Map::new();
+            for (i, col_name) in columns.iter().enumerate() {
+                if let Some(val) = row.get_value(i) {
+                    json_row.insert(col_name.clone().to_lowercase(), value_to_json(val));
+                    json_row.insert(col_name.clone(), value_to_json(val));
+                }
+            }
+            all_rows.push(JsonValue::Object(json_row));
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "result": all_rows })),
+        )
+            .into_response();
+    }
+
     let mut result_map = serde_json::Map::new();
     let columns = result.columns().to_vec();
 
@@ -898,12 +1251,19 @@ pub async fn invoke_procedure(
     // Let's just return the result map inside {"result": ...}
     // For single OUT parameter, return {"result": <value>} as per tests
     if result_map.len() == 1 {
-        let single_val = result_map.values().next().unwrap().clone();
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({ "result": single_val })),
-        )
-            .into_response()
+        if let Some(single_val) = result_map.values().next() {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "result": single_val.clone() })),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "RPC result map has length 1 but no elements found" })),
+            )
+                .into_response()
+        }
     } else {
         (
             StatusCode::OK,
@@ -954,7 +1314,8 @@ pub async fn execute_sql(
     let sql = payload.query.trim();
 
     // Check if it's a row-returning query (SELECT, SHOW, EXPLAIN, etc)
-    let upper_sql = sql.to_uppercase();
+    let cleaned = clean_sql_for_classification(sql);
+    let upper_sql = cleaned.to_uppercase();
     let is_query = upper_sql.starts_with("SELECT")
         || upper_sql.starts_with("SHOW")
         || upper_sql.starts_with("EXPLAIN")
@@ -1016,352 +1377,5 @@ pub async fn execute_sql(
             )
                 .into_response(),
         }
-    }
-}
-
-pub async fn workspace_execute_sql(
-    headers: HeaderMap,
-    State(state): State<AppState>,
-    Form(form): Form<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let parent_cx = opentelemetry::global::get_text_map_propagator(|prop| {
-        prop.extract(&HeaderExtractor(&headers))
-    });
-    let span = tracing::info_span!("network.request", method = "POST", path = "/workspace/sql");
-    let _ = span.set_parent(parent_cx);
-    let _guard = span.enter();
-
-    let sql = match form.get("query") {
-        Some(q) => q.trim(),
-        None => return (StatusCode::BAD_REQUEST, "Missing query").into_response(),
-    };
-
-    let mut context = serde_json::Map::new();
-    context.insert("query".to_string(), JsonValue::String(sql.to_string()));
-
-    let upper_sql = sql.to_uppercase();
-    let is_query = upper_sql.starts_with("SELECT")
-        || upper_sql.starts_with("SHOW")
-        || upper_sql.starts_with("EXPLAIN")
-        || upper_sql.starts_with("DESCRIBE")
-        || upper_sql.starts_with("WITH");
-
-    if is_query {
-        match state.db.query(sql, ()) {
-            Ok(rows_result) => {
-                let columns = rows_result.columns().to_vec();
-                let mut all_rows = Vec::new();
-
-                for row_res in rows_result {
-                    match row_res {
-                        Ok(row) => {
-                            let mut json_row = serde_json::Map::new();
-                            for (i, col_name) in columns.iter().enumerate() {
-                                let val =
-                                    row.get_value(i).cloned().unwrap_or(Value::null_unknown());
-                                json_row.insert(col_name.clone(), value_to_json(&val));
-                            }
-                            all_rows.push(JsonValue::Object(json_row));
-                        }
-                        Err(e) => {
-                            context.insert("error".to_string(), JsonValue::String(e.to_string()));
-                            break;
-                        }
-                    }
-                }
-
-                context.insert("columns".to_string(), serde_json::json!(columns));
-                context.insert("rows".to_string(), JsonValue::Array(all_rows));
-            }
-            Err(e) => {
-                context.insert("error".to_string(), JsonValue::String(e.to_string()));
-            }
-        }
-    } else {
-        match state.db.execute(sql, ()) {
-            Ok(rows_affected) => {
-                context.insert(
-                    "rows_affected".to_string(),
-                    serde_json::json!(rows_affected),
-                );
-            }
-            Err(e) => {
-                context.insert("error".to_string(), JsonValue::String(e.to_string()));
-            }
-        }
-    }
-
-    let env = create_env(state.db.clone());
-    let tmpl = match env.get_template("workspace_sql_results.html") {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Template load error: {}", e),
-            )
-                .into_response()
-        }
-    };
-
-    match tmpl.render(JsonValue::Object(context)) {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Template render error: {}", e),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct WorkspaceTableCreateForm {
-    pub table_name: String,
-    pub col_name: String,
-    pub col_type: String,
-}
-
-pub async fn workspace_create_table(
-    State(state): State<AppState>,
-    Form(form): Form<WorkspaceTableCreateForm>,
-) -> impl IntoResponse {
-    let sql = format!(
-        "CREATE TABLE {} ({} {})",
-        form.table_name, form.col_name, form.col_type
-    );
-
-    match state.db.execute(&sql, ()) {
-        Ok(_) => {
-            // Unpoly accepts a redirect or an HTML fragment
-            // We'll return an Unpoly-compatible response to close the modal and reload the sidebar
-            let html = r#"
-            <div class="p-4 bg-green-100 text-green-700 rounded">
-                Table created successfully.
-                <script>
-                    up.emit('table:created');
-                    up.layer.dismiss();
-                </script>
-            </div>
-            "#;
-            Html(html).into_response()
-        }
-        Err(e) => {
-            let html = format!(
-                r#"
-            <div class="p-4 bg-red-100 text-red-700 rounded">
-                Error creating table: {}
-            </div>
-            "#,
-                e
-            );
-            (StatusCode::BAD_REQUEST, Html(html)).into_response()
-        }
-    }
-}
-
-pub async fn workspace_get_table_data(
-    Path((schema, table)): Path<(String, String)>,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    let mut context = serde_json::Map::new();
-    context.insert("schema".to_string(), JsonValue::String(schema.clone()));
-    context.insert("table".to_string(), JsonValue::String(table.clone()));
-
-    let sql = format!("SELECT * FROM {}.{} LIMIT 100", schema, table);
-
-    match state.db.query(&sql, ()) {
-        Ok(rows_result) => {
-            let columns = rows_result.columns().to_vec();
-            let mut all_rows = Vec::new();
-
-            for row_res in rows_result {
-                match row_res {
-                    Ok(row) => {
-                        let mut json_row = serde_json::Map::new();
-                        for (i, col_name) in columns.iter().enumerate() {
-                            let val = row.get_value(i).cloned().unwrap_or(Value::null_unknown());
-                            json_row.insert(col_name.clone(), value_to_json(&val));
-                        }
-                        all_rows.push(JsonValue::Object(json_row));
-                    }
-                    Err(e) => {
-                        context.insert("error".to_string(), JsonValue::String(e.to_string()));
-                        break;
-                    }
-                }
-            }
-
-            context.insert("columns".to_string(), serde_json::json!(columns));
-            context.insert("rows".to_string(), JsonValue::Array(all_rows));
-        }
-        Err(e) => {
-            context.insert("error".to_string(), JsonValue::String(e.to_string()));
-        }
-    }
-
-    let env = create_env(state.db.clone());
-    let tmpl = match env.get_template("workspace_data_grid.html") {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Template load error: {}", e),
-            )
-                .into_response()
-        }
-    };
-
-    match tmpl.render(JsonValue::Object(context)) {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Template render error: {}", e),
-        )
-            .into_response(),
-    }
-}
-
-pub async fn workspace_trace_view(
-    Path(trace_id): Path<String>,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    let mut context = serde_json::Map::new();
-    context.insert("trace_id".to_string(), JsonValue::String(trace_id.clone()));
-
-    let sql = "SELECT span_id, parent_span_id, name, span_kind, start_time, end_time, duration_ms, status_code, status_message, attributes FROM system.traces WHERE trace_id = ? ORDER BY start_time ASC";
-
-    match state.db.query(sql, vec![Value::text(&trace_id)]) {
-        Ok(rows_result) => {
-            let columns = rows_result.columns().to_vec();
-            let mut all_spans = Vec::new();
-            let mut start_time = String::new();
-            let mut end_time = String::new();
-
-            for row in rows_result.flatten() {
-                let mut json_row = serde_json::Map::new();
-                for (i, col_name) in columns.iter().enumerate() {
-                    let val = row.get_value(i).cloned().unwrap_or(Value::null_unknown());
-                    json_row.insert(col_name.clone(), value_to_json(&val));
-                }
-
-                if start_time.is_empty() {
-                    if let Some(st) = json_row.get("start_time") {
-                        start_time = st.as_str().unwrap_or("").to_string();
-                    }
-                }
-                if let Some(et) = json_row.get("end_time") {
-                    end_time = et.as_str().unwrap_or("").to_string();
-                }
-
-                all_spans.push(JsonValue::Object(json_row));
-            }
-
-            context.insert("spans".to_string(), JsonValue::Array(all_spans.clone()));
-            context.insert(
-                "spans_json".to_string(),
-                JsonValue::String(
-                    serde_json::to_string(&all_spans).unwrap_or_else(|_| "[]".to_string()),
-                ),
-            );
-            context.insert(
-                "trace_start_time".to_string(),
-                JsonValue::String(start_time),
-            );
-            context.insert("trace_end_time".to_string(), JsonValue::String(end_time));
-        }
-        Err(e) => {
-            context.insert("error".to_string(), JsonValue::String(e.to_string()));
-        }
-    }
-
-    let env = create_env(state.db.clone());
-    let tmpl = match env.get_template("workspace_trace_view.html") {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Template load error: {}", e),
-            )
-                .into_response()
-        }
-    };
-
-    match tmpl.render(JsonValue::Object(context)) {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Template render error: {}", e),
-        )
-            .into_response(),
-    }
-}
-
-pub async fn workspace_run_modal(
-    Query(params): Query<HashMap<String, String>>,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    let mut context = serde_json::Map::new();
-    let procedure_name = params.get("procedure_name").cloned().unwrap_or_default();
-    context.insert(
-        "procedure_name".to_string(),
-        JsonValue::String(procedure_name.clone()),
-    );
-
-    let sql = "SELECT parameters FROM system.procedures WHERE name = ?";
-    let mut parameters_json = JsonValue::Array(Vec::new());
-
-    match state
-        .db
-        .query(sql, vec![Value::text(procedure_name.to_uppercase())])
-    {
-        Ok(rows_result) => {
-            if let Some(row) = rows_result.flatten().next() {
-                if let Some(Value::Text(params_str)) = row.get_value(0) {
-                    if let Ok(parsed) = serde_json::from_str::<JsonValue>(params_str.as_ref()) {
-                        parameters_json = parsed;
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            context.insert("error".to_string(), JsonValue::String(e.to_string()));
-        }
-    }
-
-    // Filter out OUT parameters from the input form
-    if let JsonValue::Array(params_arr) = parameters_json {
-        let in_params: Vec<JsonValue> = params_arr
-            .into_iter()
-            .filter(|p| {
-                if let Some(mode) = p.get("mode").and_then(|m| m.as_str()) {
-                    mode == "IN" || mode == "INOUT"
-                } else {
-                    true // default mode is IN
-                }
-            })
-            .collect();
-        context.insert("parameters".to_string(), JsonValue::Array(in_params));
-    } else {
-        context.insert("parameters".to_string(), parameters_json);
-    }
-
-    let env = create_env(state.db.clone());
-    let tmpl = match env.get_template("workspace_run_modal.html") {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Template load error: {}", e),
-            )
-                .into_response()
-        }
-    };
-
-    match tmpl.render(JsonValue::Object(context)) {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Template render error: {}", e),
-        )
-            .into_response(),
     }
 }

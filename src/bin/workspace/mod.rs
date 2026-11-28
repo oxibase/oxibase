@@ -50,6 +50,8 @@ pub fn install(db: &Database) {
     let trace_view_html = include_str!("templates/workspace_trace_view.html");
     let run_modal_html = include_str!("templates/workspace_run_modal.html");
     let debugger_html = include_str!("templates/workspace_debugger.html");
+    let observe_logs_html = include_str!("templates/workspace_observe_logs.html");
+    let observe_traces_html = include_str!("templates/workspace_observe_traces.html");
     let pizza_demo_sql = include_str!("templates/pizza_demo.sql");
 
     tx.execute(
@@ -105,6 +107,16 @@ pub fn install(db: &Database) {
         vec![Value::text(debugger_html)],
     )
     .unwrap();
+    tx.execute(
+        "INSERT INTO interface.templates (name, content) VALUES ('workspace_observe_logs.html', ?)",
+        vec![Value::text(observe_logs_html)],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO interface.templates (name, content) VALUES ('workspace_observe_traces.html', ?)",
+        vec![Value::text(observe_traces_html)],
+    )
+    .unwrap();
 
     tx.execute(
         "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace', 'workspace_sidebar_compute.html', NULL)",
@@ -140,8 +152,85 @@ pub fn install(db: &Database) {
         "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/debugger', 'workspace_debugger.html', NULL)",
         ()
     ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('POST', '/workspace/sql', 'workspace_sql_results.html', 'dummy')",
+        ()
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/observe/logs', 'workspace_observe_logs.html', 'SELECT id, timestamp, level, target, message, json_fields, trace_id, span_id FROM system.logs WHERE (:level = ''all'' OR level = :level) ORDER BY timestamp DESC LIMIT 100')",
+        ()
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/observe/traces', 'workspace_observe_traces.html', 'SELECT trace_id, parent_span_id, name, start_time, end_time, duration_ms, status_code FROM system.traces ORDER BY start_time DESC')",
+        ()
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/traces/{trace_id}', 'workspace_trace_view.html', 'SELECT span_id, parent_span_id, name, span_kind, start_time, end_time, duration_ms, status_code, status_message, attributes, events FROM system.traces WHERE trace_id = :trace_id ORDER BY start_time ASC')",
+        ()
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/run_modal', 'workspace_run_modal.html', 'SELECT parameters FROM system.procedures WHERE name = UPPER(:procedure_name) UNION ALL SELECT parameters FROM system.functions WHERE name = UPPER(:procedure_name)')",
+        ()
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO interface.routes (method, path, template_name, context_query) VALUES ('GET', '/workspace/data/{schema}/{table}', 'workspace_data_grid.html', 'SELECT * FROM :schema.:table LIMIT 100')",
+        ()
+    ).unwrap();
 
     tx.commit().expect("Failed to commit transaction");
+
+    // Install system telemetry functions (T001)
+    let _ = db.execute("DROP FUNCTION IF EXISTS system.get_log_histogram", ());
+    if let Err(e) = db.execute(
+        r#"
+        CREATE FUNCTION system.get_log_histogram()
+        RETURNS TABLE(level TEXT, count INT)
+        LANGUAGE SQL AS '
+          SELECT level, COUNT(*) AS count
+          FROM system.logs
+          GROUP BY level;
+        ';
+        "#,
+        (),
+    ) {
+        eprintln!("Failed to create system.get_log_histogram: {:?}", e);
+    }
+
+    let _ = db.execute("DROP FUNCTION IF EXISTS system.get_trace_timeline", ());
+    if let Err(e) = db.execute(
+        r#"
+        CREATE FUNCTION system.get_trace_timeline(p_trace_id TEXT)
+        RETURNS TABLE(
+          span_id TEXT,
+          parent_span_id TEXT,
+          name TEXT,
+          start_time TIMESTAMP,
+          end_time TIMESTAMP,
+          duration_ms INT,
+          status_code TEXT,
+          trace_start_time TIMESTAMP,
+          trace_end_time TIMESTAMP
+        )
+        LANGUAGE SQL AS '
+          SELECT 
+            span_id,
+            parent_span_id,
+            name,
+            start_time,
+            end_time,
+            duration_ms,
+            status_code,
+            (SELECT MIN(start_time) FROM system.traces WHERE trace_id = p_trace_id) AS trace_start_time,
+            (SELECT MAX(end_time) FROM system.traces WHERE trace_id = p_trace_id) AS trace_end_time
+          FROM system.traces
+          WHERE trace_id = p_trace_id
+          ORDER BY start_time ASC;
+        ';
+        "#,
+        (),
+    ) {
+        eprintln!("Failed to create system.get_trace_timeline: {:?}", e);
+    }
 
     // Run pizza demo setup script
 
@@ -246,4 +335,4 @@ fn parse_sql_script(script: &str) -> Vec<String> {
     queries
 }
 
-// ponytail: touched to force recompilation of embedded templates
+// ponytail: force template rebuild 3
