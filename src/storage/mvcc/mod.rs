@@ -70,7 +70,7 @@ pub use persistence::{
     DEFAULT_SNAPSHOT_INTERVAL,
 };
 pub use registry::{TransactionRegistry, INVALID_TRANSACTION_ID, RECOVERY_TRANSACTION_ID};
-pub use ring_buffer_table::SystemRingBufferTable;
+pub use ring_buffer_table::{RingBuffer, SystemRingBufferTable};
 pub use scanner::{EmptyScanner, MVCCScanner, RangeScanner, SingleRowScanner};
 pub use snapshot::{DiskVersionStore, SnapshotReader, SnapshotWriter};
 pub use streaming_result::{AggregationScanner, StreamingResult, VisibleRowInfo};
